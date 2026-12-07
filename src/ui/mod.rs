@@ -100,19 +100,21 @@ impl eframe::App for HermesApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.drain_events();
         egui::CentralPanel::default().show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.heading("Hermes");
-                ui.label(egui::RichText::new("peer-to-peer project exchange").weak());
-            });
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.selectable_value(&mut self.tab, Tab::Send, "⬆  Send");
-                ui.selectable_value(&mut self.tab, Tab::Receive, "⬇  Receive");
-            });
-            ui.separator();
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| match self.tab {
-                Tab::Send => self.send.ui(ui, &self.bridge),
-                Tab::Receive => self.receive.ui(ui, &self.bridge),
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                centered_column(ui, |ui| {
+                    ui.heading("Hermes");
+                    ui.label(egui::RichText::new("Seemless Collaboration").weak());
+                    ui.add_space(4.0);
+                    centered_row(ui, |ui| {
+                        ui.selectable_value(&mut self.tab, Tab::Send, "⬆  Send");
+                        ui.selectable_value(&mut self.tab, Tab::Receive, "⬇  Receive");
+                    });
+                    ui.separator();
+                    match self.tab {
+                        Tab::Send => self.send.ui(ui, &self.bridge),
+                        Tab::Receive => self.receive.ui(ui, &self.bridge),
+                    }
+                });
             });
         });
         // Keep countdowns and progress fresh while something is going on.
@@ -125,6 +127,54 @@ impl eframe::App for HermesApp {
 // ---------------------------------------------------------------------------
 // Shared widgets & formatting
 // ---------------------------------------------------------------------------
+
+/// Maximum width of the content column.
+const COLUMN_WIDTH: f32 = 560.0;
+
+/// A column of at most [`COLUMN_WIDTH`], centered horizontally, whose widgets
+/// are centered too.
+fn centered_column<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let avail = ui.available_width();
+    let width = avail.min(COLUMN_WIDTH);
+    ui.horizontal(|ui| {
+        ui.add_space(((avail - width) / 2.0).max(0.0));
+        ui.allocate_ui_with_layout(
+            egui::vec2(width, 0.0),
+            egui::Layout::top_down(egui::Align::Center),
+            |ui| {
+                ui.set_width(width);
+                add(ui)
+            },
+        )
+        .inner
+    })
+    .inner
+}
+
+/// A horizontal row centered in the available width.
+///
+/// egui lays rows out left-to-right without knowing their final width, so the
+/// width is measured and remembered; when it changes the frame is discarded and
+/// redrawn, so there's no visible jump.
+#[track_caller]
+pub(crate) fn centered_row<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let loc = std::panic::Location::caller();
+    let id = ui.scope_id().with(("centered_row", loc.file(), loc.line(), loc.column()));
+    let avail = ui.available_width();
+    let known: Option<f32> = ui.ctx().data(|d| d.get_temp(id));
+    let indent = known.map_or(0.0, |w| ((avail - w) / 2.0).max(0.0));
+
+    let res = ui.horizontal(|ui| {
+        ui.add_space(indent);
+        ui.horizontal(add)
+    });
+    let measured = res.inner.response.rect.width();
+    if known.is_none_or(|w| (w - measured).abs() > 0.5) {
+        ui.ctx().data_mut(|d| d.insert_temp(id, measured));
+        ui.ctx().request_discard("centering row");
+    }
+    res.inner.inner
+}
 
 pub(crate) fn error_banner(ui: &mut egui::Ui, msg: &str) {
     banner(ui, egui::Color32::from_rgb(120, 30, 30), "⚠", msg);

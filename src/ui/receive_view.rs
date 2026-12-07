@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use eframe::egui;
 
-use super::{error_banner, fmt_bytes, fmt_duration, progress_block, success_banner, Bridge, UiEvent};
+use super::{centered_row, error_banner, fmt_bytes, fmt_duration, progress_block, success_banner, Bridge, UiEvent};
 use crate::auth::{now_unix, ShareTicket};
 use crate::config;
 use crate::transfer::{receive, NetMode, ReceiveOptions, SyncSummary, TransferProgress};
@@ -90,7 +90,7 @@ impl ReceiveView {
             ui.add_space(8.0);
 
             ui.strong("Destination folder");
-            ui.horizontal(|ui| {
+            centered_row(ui, |ui| {
                 if ui.button("📁 Choose folder…").clicked() {
                     if let Some(dir) = rfd::FileDialog::new().set_title("Download into").pick_folder() {
                         self.dest = Some(dir);

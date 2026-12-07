@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use eframe::egui;
 
-use super::{error_banner, fmt_bytes, fmt_duration, progress_block, success_banner, Bridge, UiEvent};
+use super::{centered_row, error_banner, fmt_bytes, fmt_duration, progress_block, success_banner, Bridge, UiEvent};
 use crate::auth::{generate_password, now_unix, ShareTicket};
 use crate::config::{DEFAULT_TTL_INDEX, TTL_PRESETS};
 use crate::transfer::{Host, TransferProgress};
@@ -90,7 +90,7 @@ impl SendView {
         let enabled = !self.preparing;
         ui.add_enabled_ui(enabled, |ui| {
             ui.strong("Project folder");
-            ui.horizontal(|ui| {
+            centered_row(ui, |ui| {
                 if ui.button("📁 Choose folder…").clicked() {
                     if let Some(dir) = rfd::FileDialog::new().set_title("Folder to share").pick_folder() {
                         self.folder = Some(dir);
@@ -105,7 +105,7 @@ impl SendView {
             ui.add_space(8.0);
 
             ui.strong("Password");
-            ui.horizontal(|ui| {
+            centered_row(ui, |ui| {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.password)
                         .password(!self.show_password)
@@ -113,6 +113,9 @@ impl SendView {
                         .font(egui::TextStyle::Monospace),
                 );
                 ui.checkbox(&mut self.show_password, "show");
+            });
+
+            centered_row(ui, |ui| {
                 if ui.button("🎲 Generate").clicked() {
                     self.password = generate_password();
                 }
@@ -121,10 +124,11 @@ impl SendView {
                     self.copy(ui, "Password", pw);
                 }
             });
+
             ui.add_space(8.0);
 
             ui.strong("Link expires after");
-            ui.horizontal(|ui| {
+            centered_row(ui, |ui| {
                 for (i, preset) in TTL_PRESETS.iter().enumerate() {
                     ui.radio_value(&mut self.ttl_index, i, preset.label);
                 }
@@ -198,7 +202,7 @@ impl SendView {
         );
         let link = active.link.clone();
         let pw = self.password.trim().to_string();
-        ui.horizontal(|ui| {
+        centered_row(ui, |ui| {
             if ui.button("📋 Copy link").clicked() {
                 self.copy(ui, "Link", link);
             }
@@ -215,7 +219,7 @@ impl SendView {
 
         let Some(active) = &self.active else { return };
         if let Some(s) = &status {
-            egui::Grid::new("share_status").num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
+            centered_row(ui, |ui| egui::Grid::new("share_status").num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
                 ui.label("Files");
                 ui.label(format!("{} ({})", s.files, fmt_bytes(s.bytes)));
                 ui.end_row();
@@ -228,13 +232,13 @@ impl SendView {
                 ui.label("Failed attempts");
                 ui.label(format!("{} / {}", s.failed_attempts, crate::config::MAX_FAILED_ATTEMPTS));
                 ui.end_row();
-            });
+            }));
         }
         ui.add_space(12.0);
 
         let host = active.host.clone();
         let share_id = active.ticket.share_id;
-        ui.horizontal(|ui| {
+        centered_row(ui, |ui| {
             if !revoked && ui.button("⛔ Revoke link").clicked() {
                 host.revoke(&share_id);
             }
