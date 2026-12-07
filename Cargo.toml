@@ -1,0 +1,43 @@
+[package]
+name = "hermes"
+version = "0.1.0"
+edition = "2021"
+description = "Minimal peer-to-peer file exchange for OpenUSD CG projects, textures and audio"
+license = "MIT OR Apache-2.0"
+default-run = "hermes"
+
+[lib]
+name = "hermes"
+path = "src/lib.rs"
+
+[[bin]]
+name = "hermes"
+path = "src/main.rs"
+
+[dependencies]
+iroh = "1.6"
+iroh-blobs = "0.105"
+tokio = { version = "1.54", features = ["full"] }
+spake2 = "0.4"
+postcard = { version = "1.1", features = ["use-std"] }
+serde = { version = "1", features = ["derive"] }
+blake3 = { version = "1.8", features = ["mmap", "rayon"] }
+walkdir = "2.5"
+thiserror = "2"
+base64 = "0.22"
+rand = "0.8"
+hmac = "0.12"
+sha2 = "0.10"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+eframe = "0.38"
+rfd = "0.18"
+dirs = "6"
+futures-lite = "2"
+
+[dev-dependencies]
+tempfile = "3"
+anyhow = "1"
+
+[profile.release]
+lto = "thin"
