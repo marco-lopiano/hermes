@@ -12,6 +12,7 @@ It is a single, self-contained Rust binary. The networking uses [iroh](https://i
 - **Folder layout kept exactly.** Each file is written to `<destination>/<path in project>`, so USD relative references, sublayers, payloads and UDIM texture paths still resolve.
 - **Password protection with no secret in the link.** The link (`hermesticket://…`) only holds the share id, the host's address and the expiry time. The password is checked with SPAKE2, so it is never sent over the network in any form.
 - **Expiry, revocation and lockout.** A share lasts 1 h, 6 h or 24 h. You can revoke it with one click. After 5 wrong passwords it locks.
+- **History.** A panel at the bottom of each tab lists the shares you created and the projects you received. You can delete single entries or clear the list, and the history is still there after you restart. Passwords are never saved.
 - **CG-aware ignore rules.** Hermes skips `.DS_Store`, `Thumbs.db`, `.git`, `.mayaSwatches`, `*.hip.lc`, `*.blend1`, and lock, swap and backup files.
 
 ## Build & run
@@ -40,6 +41,7 @@ cargo test
 |---|---|
 | `tests/manifest_tests.rs` | Path normalization, path-traversal rejection (`..`, absolute paths, drive letters, backslashes, symlink escapes), ignore rules, hashing |
 | `tests/auth_expiry_tests.rs` | Ticket encoding (and that it contains no password), expiry, revocation, lockout after 5 attempts, the SPAKE2 handshake |
+| `tests/history_tests.rs` | History survives a restart, deletions are saved, the list is capped, a corrupt file is backed up instead of crashing, no password is stored |
 | `tests/transfer_e2e_tests.rs` | Two local iroh endpoints running a full sync, then an incremental re-sync that skips unchanged files, wrong password then lockout, expired and revoked shares, an unauthenticated peer blocked from blobs, an offline host |
 
 ## Usage
@@ -47,15 +49,16 @@ cargo test
 ### Sending
 1. Open the **Send** tab and click **Choose folder…** to pick the project root.
 2. Keep the generated password or type your own, then choose how long the link stays valid.
-3. Click **Create share link**. Hermes hashes the files and shows a `hermesticket://…` link.
-4. Send the link and the password to your collaborator **over two different channels**.
-5. Keep Hermes open while they download. The panel shows connected peers, failed attempts and the time left. Click **Revoke link** to stop the share immediately.
+3. Click **Create share link**. Hermes hashes the files and adds the share to the **Sent** history at the bottom. The form stays ready for the next share.
+4. In that history entry, copy the link and the password, and send them to your collaborator **over two different channels**.
+5. Keep Hermes open while they download. The entry shows connected peers, failed attempts and the time left. Click **Revoke** to stop the share immediately. **Delete** removes the entry and also stops the share if it is still active.
 
 ### Receiving
 1. Open the **Receive** tab and paste the link. Hermes shows the project name and when the link expires.
 2. Enter the password and choose a destination folder.
 3. Click **Download / Sync**. You'll see progress for files, bytes, speed and the current file.
-4. To pick up later changes, sync into the same folder again. Only files that changed are downloaded.
+4. Each sync, successful or failed, is added to the **Received** history. Click **Sync again** in an entry to fill in its link and folder again; you only need to re-enter the password. Deleting an entry never deletes downloaded files.
+5. To pick up later changes, sync into the same folder again. Only files that changed are downloaded.
 
 ## Architecture
 
@@ -65,6 +68,7 @@ src/
 ├── lib.rs             module exports, unified AppError (thiserror)
 ├── config.rs          TTL presets, CG ignore rules, blob-store locations (OS cache dir)
 ├── manifest.rs        walkdir scanner, BLAKE3 hashing, validate_rel_path / safe_dest_path
+├── history.rs         sent/received history saved as JSON in the OS data dir (no passwords)
 ├── auth.rs            ShareTicket, ShareSession (expiry/revoke/lockout), SPAKE2 + key confirmation
 ├── transfer.rs        iroh Endpoint + Router, control ALPN, iroh-blobs serving and sync
 └── ui/                egui views; background tasks report back through a channel

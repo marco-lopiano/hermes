@@ -53,6 +53,18 @@ pub fn share_id_hex(id: &ShareId) -> String {
     id.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Parse the output of [`share_id_hex`].
+pub fn parse_share_id_hex(s: &str) -> Option<ShareId> {
+    if s.len() != 32 || !s.is_ascii() {
+        return None;
+    }
+    let mut id = [0u8; 16];
+    for (i, b) in id.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).ok()?;
+    }
+    Some(id)
+}
+
 /// Generate a fresh random share id.
 pub fn new_share_id() -> ShareId {
     rand::rngs::OsRng.gen()

@@ -1,20 +1,20 @@
-//! "Send" tab: pick a folder, set a password and lifetime, share the link.
+//! "Send" tab: pick a folder, set a password and lifetime, create share links.
+//! Created shares are listed in the history panel at the bottom.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Instant;
 
 use eframe::egui;
 
-use super::{centered_row, error_banner, fmt_bytes, fmt_duration, progress_block, success_banner, Bridge, UiEvent};
-use crate::auth::{generate_password, now_unix, ShareTicket};
-use crate::config::{DEFAULT_TTL_INDEX, TTL_PRESETS};
-use crate::transfer::{Host, TransferProgress};
-
-struct ActiveShare {
-    host: Host,
-    ticket: ShareTicket,
-    link: String,
-}
+use super::{
+    centered_row, entry_card, error_banner, fmt_ago, fmt_bytes, fmt_duration, progress_block,
+    reveal_in_file_manager, success_banner, Bridge, UiEvent,
+};
+use crate::auth::{generate_password, now_unix, parse_share_id_hex, share_id_hex, ShareTicket};
+use crate::config::{DEFAULT_TTL_INDEX, MAX_FAILED_ATTEMPTS, TTL_PRESETS};
+use crate::history::{HistoryStore, SentEntry};
+use crate::transfer::{Host, ShareStatus, TransferProgress};
 
 pub struct SendView {
     folder: Option<PathBuf>,
@@ -23,9 +23,15 @@ pub struct SendView {
     ttl_index: usize,
     preparing: bool,
     progress: TransferProgress,
-    active: Option<ActiveShare>,
     error: Option<String>,
+    notice: Option<String>,
     copied: Option<(&'static str, Instant)>,
+    /// The running host, once a share has been created.
+    host: Option<Host>,
+    /// Passwords of shares created in this session, by hex share id.
+    /// Kept in memory only — never saved with the history.
+    passwords: HashMap<String, String>,
+    confirm_clear: bool,
 }
 
 impl Default for SendView {
@@ -37,26 +43,53 @@ impl Default for SendView {
             ttl_index: DEFAULT_TTL_INDEX,
             preparing: false,
             progress: TransferProgress::default(),
-            active: None,
             error: None,
+            notice: None,
             copied: None,
+            host: None,
+            passwords: HashMap::new(),
+            confirm_clear: false,
         }
     }
 }
 
+/// What a click in the history list asks for (applied after drawing).
+enum Action {
+    Copy(&'static str, String),
+    Revoke(String),
+    Delete(u64, String),
+    ClearAll,
+}
+
 impl SendView {
     pub fn is_active(&self) -> bool {
-        self.preparing || self.active.is_some()
+        self.preparing || !self.passwords.is_empty()
     }
 
     pub fn on_progress(&mut self, p: TransferProgress) {
         self.progress = p;
     }
 
-    pub fn on_ready(&mut self, host: Host, ticket: ShareTicket) {
+    pub fn on_ready(&mut self, host: Host, ticket: ShareTicket, folder: PathBuf, password: String, history: &mut HistoryStore) {
         self.preparing = false;
-        let link = ticket.encode();
-        self.active = Some(ActiveShare { host, ticket, link });
+        let status = host.share_status(&ticket.share_id);
+        let hex = share_id_hex(&ticket.share_id);
+        history.add_sent(SentEntry {
+            id: 0,
+            share_id: hex.clone(),
+            label: ticket.label.clone(),
+            folder,
+            link: ticket.encode(),
+            created_at_unix: now_unix(),
+            expires_at_unix: ticket.expires_at_unix,
+            files: status.as_ref().map_or(0, |s| s.files as u64),
+            bytes: status.as_ref().map_or(0, |s| s.bytes),
+        });
+        self.passwords.insert(hex, password);
+        self.host = Some(host);
+        // Fresh password for the next share.
+        self.password = generate_password();
+        self.notice = Some(format!("Share link for “{}” created. Copy it from the history below.", ticket.label));
     }
 
     pub fn on_failed(&mut self, e: String) {
@@ -64,8 +97,8 @@ impl SendView {
         self.error = Some(e);
     }
 
-    fn copy(&mut self, ui: &egui::Ui, what: &'static str, text: String) {
-        ui.ctx().copy_text(text);
+    fn copy(&mut self, ctx: &egui::Context, what: &'static str, text: String) {
+        ctx.copy_text(text);
         self.copied = Some((what, Instant::now()));
     }
 
@@ -73,12 +106,11 @@ impl SendView {
         if let Some(e) = &self.error {
             error_banner(ui, e);
             ui.add_space(6.0);
+        } else if let Some(n) = &self.notice {
+            success_banner(ui, n);
+            ui.add_space(6.0);
         }
-        if self.active.is_some() {
-            self.active_ui(ui);
-        } else {
-            self.setup_ui(ui, bridge);
-        }
+        self.setup_ui(ui, bridge);
         if let Some((what, t)) = self.copied {
             if t.elapsed().as_secs() < 3 {
                 ui.label(egui::RichText::new(format!("{what} copied to clipboard")).weak());
@@ -89,6 +121,7 @@ impl SendView {
     fn setup_ui(&mut self, ui: &mut egui::Ui, bridge: &Bridge) {
         let enabled = !self.preparing;
         ui.add_enabled_ui(enabled, |ui| {
+            ui.add_space(4.0);
             ui.strong("Project folder");
             centered_row(ui, |ui| {
                 if ui.button("📁 Choose folder…").clicked() {
@@ -121,7 +154,7 @@ impl SendView {
                 }
                 if ui.button("📋 Copy").clicked() {
                     let pw = self.password.trim().to_string();
-                    self.copy(ui, "Password", pw);
+                    self.copy(ui.ctx(), "Password", pw);
                 }
             });
 
@@ -150,6 +183,7 @@ impl SendView {
     fn start(&mut self, bridge: &Bridge) {
         let Some(folder) = self.folder.clone() else { return };
         self.error = None;
+        self.notice = None;
         self.preparing = true;
         self.progress = TransferProgress::default();
         let password = self.password.trim().to_string();
@@ -166,89 +200,147 @@ impl SendView {
             }
             .await;
             match res {
-                Ok((host, ticket)) => b.send(UiEvent::ShareReady { host, ticket }),
+                Ok((host, ticket)) => b.send(UiEvent::ShareReady { host, ticket, folder, password }),
                 Err(e) => b.send(UiEvent::SendFailed(e.to_string())),
             }
         });
     }
 
-    fn active_ui(&mut self, ui: &mut egui::Ui) {
-        let Some(active) = &self.active else { return };
-        let status = active.host.share_status(&active.ticket.share_id);
+    fn live_status(&self, share_id_hex: &str) -> Option<ShareStatus> {
+        let host = self.host.as_ref()?;
+        host.share_status(&parse_share_id_hex(share_id_hex)?)
+    }
+
+    /// Stop a share that is still being served (no-op otherwise).
+    fn stop_share(&mut self, share_id_hex: &str, remove: bool) {
+        if let (Some(host), Some(id)) = (&self.host, parse_share_id_hex(share_id_hex)) {
+            host.revoke(&id);
+            if remove {
+                host.remove_share(&id);
+            }
+        }
+        if remove {
+            self.passwords.remove(share_id_hex);
+        }
+    }
+
+    /// The history list shown in the bottom panel.
+    pub fn history_ui(&mut self, ui: &mut egui::Ui, history: &mut HistoryStore) {
+        let mut actions = Vec::new();
         let now = now_unix();
 
-        let (revoked, expired, locked) = match &status {
-            Some(s) => (s.revoked, now >= s.expires_at_unix, s.locked),
-            None => (true, false, false),
-        };
-        if revoked {
-            error_banner(ui, "This share was revoked. The link no longer works.");
-        } else if expired {
-            error_banner(ui, "This share has expired.");
-        } else if locked {
-            error_banner(ui, "Locked after too many wrong passwords. Peers already connected keep access; create a new share for anyone else.");
-        } else {
-            success_banner(ui, &format!("Sharing “{}” — keep Hermes open while your collaborator downloads.", active.ticket.label));
-        }
-        ui.add_space(8.0);
-
-        ui.strong("Share link");
-        let mut link = active.link.clone();
-        ui.add(
-            egui::TextEdit::multiline(&mut link)
-                .desired_rows(3)
-                .desired_width(f32::INFINITY)
-                .font(egui::TextStyle::Monospace),
-        );
-        let link = active.link.clone();
-        let pw = self.password.trim().to_string();
         centered_row(ui, |ui| {
-            if ui.button("📋 Copy link").clicked() {
-                self.copy(ui, "Link", link);
-            }
-            if ui.button("📋 Copy password").clicked() {
-                self.copy(ui, "Password", pw);
+            ui.strong(format!("Sent ({})", history.sent().len()));
+            if !history.sent().is_empty() {
+                if self.confirm_clear {
+                    ui.label("Delete all entries and stop active shares?");
+                    if ui.button("Yes, clear").clicked() {
+                        actions.push(Action::ClearAll);
+                    }
+                    if ui.button("No").clicked() {
+                        self.confirm_clear = false;
+                    }
+                } else if ui.small_button("Clear all").clicked() {
+                    self.confirm_clear = true;
+                }
             }
         });
-        ui.label(
-            egui::RichText::new("Send the password through a different channel than the link (e.g. link by email, password by chat).")
-                .weak()
-                .small(),
-        );
-        ui.add_space(8.0);
-
-        let Some(active) = &self.active else { return };
-        if let Some(s) = &status {
-            centered_row(ui, |ui| egui::Grid::new("share_status").num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
-                ui.label("Files");
-                ui.label(format!("{} ({})", s.files, fmt_bytes(s.bytes)));
-                ui.end_row();
-                ui.label("Expires in");
-                ui.label(if expired { "expired".to_string() } else { fmt_duration(s.expires_at_unix - now) });
-                ui.end_row();
-                ui.label("Connected peers");
-                ui.label(s.authorized_peers.to_string());
-                ui.end_row();
-                ui.label("Failed attempts");
-                ui.label(format!("{} / {}", s.failed_attempts, crate::config::MAX_FAILED_ATTEMPTS));
-                ui.end_row();
-            }));
+        if history.sent().is_empty() {
+            ui.label(egui::RichText::new("Share links you create appear here.").weak());
         }
-        ui.add_space(12.0);
 
-        let host = active.host.clone();
-        let share_id = active.ticket.share_id;
-        centered_row(ui, |ui| {
-            if !revoked && ui.button("⛔ Revoke link").clicked() {
-                host.revoke(&share_id);
+        for entry in history.sent() {
+            let status = self.live_status(&entry.share_id);
+            let password = self.passwords.get(&entry.share_id);
+            let serving = status.as_ref().is_some_and(|s| !s.revoked && now < s.expires_at_unix);
+
+            let (state, color) = match &status {
+                Some(s) if s.revoked => ("Revoked".to_string(), ui.visuals().error_fg_color),
+                Some(s) if now >= s.expires_at_unix => ("Expired".to_string(), ui.visuals().weak_text_color()),
+                Some(s) if s.locked => ("Locked (too many wrong passwords)".to_string(), ui.visuals().warn_fg_color),
+                Some(s) => (format!("● Active · expires in {}", fmt_duration(s.expires_at_unix - now)), egui::Color32::from_rgb(70, 170, 100)),
+                None if now >= entry.expires_at_unix => ("Expired".to_string(), ui.visuals().weak_text_color()),
+                None => ("Ended (Hermes was closed)".to_string(), ui.visuals().weak_text_color()),
+            };
+
+            entry_card(ui, |ui| {
+                centered_row(ui, |ui| {
+                    ui.strong(&entry.label);
+                    ui.label(egui::RichText::new(state).color(color));
+                });
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{} files · {} · created {}",
+                        entry.files,
+                        fmt_bytes(entry.bytes),
+                        fmt_ago(entry.created_at_unix, now)
+                    ))
+                    .weak()
+                    .small(),
+                );
+                ui.label(egui::RichText::new(entry.folder.display().to_string()).monospace().small().weak());
+
+                if serving {
+                    let mut link = entry.link.clone();
+                    ui.add(
+                        egui::TextEdit::singleline(&mut link)
+                            .desired_width(f32::INFINITY)
+                            .font(egui::TextStyle::Monospace),
+                    );
+                    if let Some(s) = &status {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{} connected peer(s) · {} / {} failed attempts",
+                                s.authorized_peers, s.failed_attempts, MAX_FAILED_ATTEMPTS
+                            ))
+                            .small(),
+                        );
+                    }
+                }
+
+                centered_row(ui, |ui| {
+                    if serving {
+                        if ui.button("📋 Copy link").clicked() {
+                            actions.push(Action::Copy("Link", entry.link.clone()));
+                        }
+                        if let Some(pw) = password {
+                            if ui.button("📋 Copy password").clicked() {
+                                actions.push(Action::Copy("Password", pw.clone()));
+                            }
+                        }
+                        if ui.button("⛔ Revoke").clicked() {
+                            actions.push(Action::Revoke(entry.share_id.clone()));
+                        }
+                    }
+                    if ui.button("📂 Show folder").clicked() {
+                        reveal_in_file_manager(&entry.folder);
+                    }
+                    let del = ui.button("🗑 Delete");
+                    let del = if serving { del.on_hover_text("Also stops this share") } else { del };
+                    if del.clicked() {
+                        actions.push(Action::Delete(entry.id, entry.share_id.clone()));
+                    }
+                });
+            });
+        }
+
+        for action in actions {
+            match action {
+                Action::Copy(what, text) => self.copy(ui.ctx(), what, text),
+                Action::Revoke(share) => self.stop_share(&share, false),
+                Action::Delete(id, share) => {
+                    self.stop_share(&share, true);
+                    history.remove_sent(id);
+                }
+                Action::ClearAll => {
+                    let shares: Vec<String> = history.sent().iter().map(|e| e.share_id.clone()).collect();
+                    for s in shares {
+                        self.stop_share(&s, true);
+                    }
+                    history.clear_sent();
+                    self.confirm_clear = false;
+                }
             }
-            if ui.button("➕ New share").clicked() {
-                host.revoke(&share_id);
-                host.remove_share(&share_id);
-                self.active = None;
-                self.password = generate_password();
-                self.error = None;
-            }
-        });
+        }
     }
 }

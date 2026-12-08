@@ -1,13 +1,26 @@
 //! "Receive" tab: paste a link, enter the password, choose a destination, sync.
+//! Finished syncs are listed in the history panel at the bottom.
 
 use std::path::PathBuf;
 
 use eframe::egui;
 
-use super::{centered_row, error_banner, fmt_bytes, fmt_duration, progress_block, success_banner, Bridge, UiEvent};
+use super::{
+    centered_row, entry_card, error_banner, fmt_ago, fmt_bytes, fmt_duration, progress_block,
+    reveal_in_file_manager, success_banner, Bridge, UiEvent,
+};
 use crate::auth::{now_unix, ShareTicket};
 use crate::config;
+use crate::history::{HistoryStore, ReceiveOutcome, ReceivedEntry};
 use crate::transfer::{receive, NetMode, ReceiveOptions, SyncSummary, TransferProgress};
+
+/// What will be recorded in the history when the running sync ends.
+struct Pending {
+    label: String,
+    host: String,
+    link: String,
+    dest: PathBuf,
+}
 
 #[derive(Default)]
 pub struct ReceiveView {
@@ -16,8 +29,16 @@ pub struct ReceiveView {
     dest: Option<PathBuf>,
     progress: TransferProgress,
     task: Option<tokio::task::JoinHandle<()>>,
+    pending: Option<Pending>,
     error: Option<String>,
     result: Option<SyncSummary>,
+    confirm_clear: bool,
+}
+
+enum Action {
+    SyncAgain(String, PathBuf),
+    Delete(u64),
+    ClearAll,
 }
 
 impl ReceiveView {
@@ -31,15 +52,40 @@ impl ReceiveView {
         }
     }
 
-    pub fn on_finished(&mut self, r: Result<SyncSummary, String>) {
-        self.task = None;
+    pub fn on_finished(&mut self, r: Result<SyncSummary, String>, history: &mut HistoryStore) {
+        if self.task.take().is_none() {
+            return; // a cancelled run reporting late
+        }
+        let outcome = match &r {
+            Ok(s) => ReceiveOutcome::Completed {
+                files_downloaded: s.files_downloaded,
+                files_skipped: s.files_skipped,
+                bytes_downloaded: s.bytes_downloaded,
+            },
+            Err(e) => ReceiveOutcome::Failed { error: e.clone() },
+        };
+        self.record(outcome, history);
         match r {
             Ok(s) => self.result = Some(s),
             Err(e) => self.error = Some(e),
         }
     }
 
-    pub fn ui(&mut self, ui: &mut egui::Ui, bridge: &Bridge) {
+    fn record(&mut self, outcome: ReceiveOutcome, history: &mut HistoryStore) {
+        if let Some(p) = self.pending.take() {
+            history.add_received(ReceivedEntry {
+                id: 0,
+                label: p.label,
+                host: p.host,
+                dest: p.dest,
+                link: p.link,
+                finished_at_unix: now_unix(),
+                outcome,
+            });
+        }
+    }
+
+    pub fn ui(&mut self, ui: &mut egui::Ui, bridge: &Bridge, history: &mut HistoryStore) {
         if let Some(e) = &self.error {
             error_banner(ui, e);
             ui.add_space(6.0);
@@ -116,6 +162,7 @@ impl ReceiveView {
                 if let Some(t) = self.task.take() {
                     t.abort();
                 }
+                self.record(ReceiveOutcome::Failed { error: "Cancelled".into() }, history);
                 self.error = Some("Cancelled. Downloaded data is kept and the next sync will resume.".into());
             }
         } else {
@@ -131,6 +178,13 @@ impl ReceiveView {
         self.error = None;
         self.result = None;
         self.progress = TransferProgress::default();
+        // Only links that parse are worth recording; others fail immediately.
+        self.pending = ShareTicket::decode(&self.ticket).ok().map(|t| Pending {
+            label: t.label.clone(),
+            host: t.host.id.fmt_short().to_string(),
+            link: t.encode(),
+            dest: dest.clone(),
+        });
         let opts = ReceiveOptions {
             ticket: self.ticket.clone(),
             password: self.password.clone(),
@@ -144,5 +198,97 @@ impl ReceiveView {
             let res = receive(opts, move |p| pb.send(UiEvent::RecvProgress(p))).await;
             b.send(UiEvent::RecvFinished(res.map_err(|e| e.to_string())));
         }));
+    }
+
+    /// The history list shown in the bottom panel.
+    pub fn history_ui(&mut self, ui: &mut egui::Ui, history: &mut HistoryStore) {
+        let mut actions = Vec::new();
+        let now = now_unix();
+        let busy = self.is_busy();
+
+        centered_row(ui, |ui| {
+            ui.strong(format!("Received ({})", history.received().len()));
+            if !history.received().is_empty() {
+                if self.confirm_clear {
+                    ui.label("Delete all entries?");
+                    if ui.button("Yes, clear").clicked() {
+                        actions.push(Action::ClearAll);
+                    }
+                    if ui.button("No").clicked() {
+                        self.confirm_clear = false;
+                    }
+                } else if ui.small_button("Clear all").clicked() {
+                    self.confirm_clear = true;
+                }
+            }
+        });
+        if history.received().is_empty() {
+            ui.label(egui::RichText::new("Projects you download appear here. Deleting an entry never deletes files.").weak());
+        }
+
+        for entry in history.received() {
+            entry_card(ui, |ui| {
+                centered_row(ui, |ui| {
+                    ui.strong(&entry.label);
+                    match &entry.outcome {
+                        ReceiveOutcome::Completed { .. } => {
+                            ui.label(egui::RichText::new("✔ Completed").color(egui::Color32::from_rgb(70, 170, 100)))
+                        }
+                        ReceiveOutcome::Failed { .. } => {
+                            ui.label(egui::RichText::new("✖ Failed").color(ui.visuals().error_fg_color))
+                        }
+                    };
+                    ui.label(egui::RichText::new(fmt_ago(entry.finished_at_unix, now)).weak().small());
+                });
+                match &entry.outcome {
+                    ReceiveOutcome::Completed { files_downloaded, files_skipped, bytes_downloaded } => {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{files_downloaded} downloaded ({}) · {files_skipped} up to date · from {}",
+                                fmt_bytes(*bytes_downloaded),
+                                entry.host
+                            ))
+                            .small(),
+                        );
+                    }
+                    ReceiveOutcome::Failed { error } => {
+                        ui.label(egui::RichText::new(error).small().color(ui.visuals().error_fg_color));
+                    }
+                }
+                ui.label(egui::RichText::new(entry.dest.display().to_string()).monospace().small().weak());
+
+                centered_row(ui, |ui| {
+                    let again = ui
+                        .add_enabled(!busy, egui::Button::new("↻ Sync again"))
+                        .on_hover_text("Fill in the link and destination above; enter the password to start");
+                    if again.clicked() {
+                        actions.push(Action::SyncAgain(entry.link.clone(), entry.dest.clone()));
+                    }
+                    if ui.button("📂 Open folder").clicked() {
+                        reveal_in_file_manager(&entry.dest);
+                    }
+                    if ui.button("🗑 Delete").on_hover_text("Removes the entry only; files stay on disk").clicked() {
+                        actions.push(Action::Delete(entry.id));
+                    }
+                });
+            });
+        }
+
+        for action in actions {
+            match action {
+                Action::SyncAgain(link, dest) => {
+                    self.ticket = link;
+                    self.dest = Some(dest);
+                    self.password.clear();
+                    self.error = None;
+                    self.result = None;
+                }
+                Action::Delete(id) => history.remove_received(id),
+                Action::ClearAll => {
+                    history.clear_received();
+                    self.confirm_clear = false;
+                }
+            }
+        }
     }
 }

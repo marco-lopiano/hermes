@@ -1,6 +1,9 @@
 //! Hermes desktop app entry point: a tokio runtime for networking plus an
 //! eframe/egui window on the main thread.
 
+// Release builds on Windows are GUI apps: don't open a console window.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 use std::sync::{Arc, Mutex};
 
 use eframe::egui;
@@ -23,7 +26,7 @@ fn main() -> eframe::Result {
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("Hermes")
+            .with_title(concat!("Hermes ", env!("CARGO_PKG_VERSION")))
             .with_inner_size([600.0, 680.0])
             .with_min_inner_size([460.0, 480.0]),
         ..Default::default()

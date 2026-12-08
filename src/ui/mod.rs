@@ -11,6 +11,7 @@ use std::time::Duration;
 use eframe::egui;
 
 use crate::auth::ShareTicket;
+use crate::history::{default_history_path, HistoryStore};
 use crate::transfer::{Host, HostConfig, SyncSummary, TransferProgress};
 
 pub use receive_view::ReceiveView;
@@ -23,7 +24,7 @@ pub type SharedHost = Arc<Mutex<Option<Host>>>;
 #[derive(Debug)]
 pub enum UiEvent {
     SendProgress(TransferProgress),
-    ShareReady { host: Host, ticket: ShareTicket },
+    ShareReady { host: Host, ticket: ShareTicket, folder: std::path::PathBuf, password: String },
     SendFailed(String),
     RecvProgress(TransferProgress),
     RecvFinished(Result<SyncSummary, String>),
@@ -74,23 +75,33 @@ pub struct HermesApp {
     tab: Tab,
     send: SendView,
     receive: ReceiveView,
+    history: HistoryStore,
 }
 
 impl HermesApp {
     pub fn new(cc: &eframe::CreationContext<'_>, rt: tokio::runtime::Handle, host: SharedHost) -> Self {
         let (tx, rx) = mpsc::channel();
         let bridge = Bridge { rt, tx, ctx: cc.egui_ctx.clone(), host };
-        Self { bridge, rx, tab: Tab::Send, send: SendView::default(), receive: ReceiveView::default() }
+        Self {
+            bridge,
+            rx,
+            tab: Tab::Send,
+            send: SendView::default(),
+            receive: ReceiveView::default(),
+            history: HistoryStore::open(default_history_path()),
+        }
     }
 
     fn drain_events(&mut self) {
         while let Ok(ev) = self.rx.try_recv() {
             match ev {
                 UiEvent::SendProgress(p) => self.send.on_progress(p),
-                UiEvent::ShareReady { host, ticket } => self.send.on_ready(host, ticket),
+                UiEvent::ShareReady { host, ticket, folder, password } => {
+                    self.send.on_ready(host, ticket, folder, password, &mut self.history)
+                }
                 UiEvent::SendFailed(e) => self.send.on_failed(e),
                 UiEvent::RecvProgress(p) => self.receive.on_progress(p),
-                UiEvent::RecvFinished(r) => self.receive.on_finished(r),
+                UiEvent::RecvFinished(r) => self.receive.on_finished(r, &mut self.history),
             }
         }
     }
@@ -99,21 +110,39 @@ impl HermesApp {
 impl eframe::App for HermesApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.drain_events();
+        egui::Panel::bottom("history")
+            .resizable(true)
+            .default_size(240.0)
+            .min_size(110.0)
+            .show(ui, |ui| {
+                ui.add_space(6.0);
+                egui::ScrollArea::vertical().id_salt("history_scroll").auto_shrink([false, false]).show(ui, |ui| {
+                    centered_column(ui, |ui| {
+                        if let Some(e) = &self.history.last_error {
+                            error_banner(ui, e);
+                        }
+                        match self.tab {
+                            Tab::Send => self.send.history_ui(ui, &mut self.history),
+                            Tab::Receive => self.receive.history_ui(ui, &mut self.history),
+                        }
+                    });
+                });
+            });
         egui::CentralPanel::default().show(ui, |ui| {
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            egui::ScrollArea::vertical().id_salt("main_scroll").auto_shrink([false, false]).show(ui, |ui| {
                 centered_column(ui, |ui| {
-                    ui.heading("Hermes");
-                    ui.label(egui::RichText::new("Seemless Collaboration").weak());
                     ui.add_space(4.0);
                     centered_row(ui, |ui| {
                         ui.selectable_value(&mut self.tab, Tab::Send, "⬆  Send");
                         ui.selectable_value(&mut self.tab, Tab::Receive, "⬇  Receive");
                     });
                     ui.separator();
+                    ui.add_space(4.0);
                     match self.tab {
                         Tab::Send => self.send.ui(ui, &self.bridge),
-                        Tab::Receive => self.receive.ui(ui, &self.bridge),
+                        Tab::Receive => self.receive.ui(ui, &self.bridge, &mut self.history),
                     }
+                    ui.add_space(4.0);
                 });
             });
         });
@@ -127,6 +156,41 @@ impl eframe::App for HermesApp {
 // ---------------------------------------------------------------------------
 // Shared widgets & formatting
 // ---------------------------------------------------------------------------
+
+/// A bordered card for one history entry.
+pub(crate) fn entry_card(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::group(ui.style()).corner_radius(6.0).inner_margin(8.0).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        add(ui);
+    });
+    ui.add_space(4.0);
+}
+
+/// "just now", "5 min ago", "3 h ago", "2 days ago".
+pub fn fmt_ago(then_unix: u64, now_unix: u64) -> String {
+    let d = now_unix.saturating_sub(then_unix);
+    match d {
+        0..=59 => "just now".into(),
+        60..=3599 => format!("{} min ago", d / 60),
+        3600..=86_399 => format!("{} h ago", d / 3600),
+        86_400..=172_799 => "yesterday".into(),
+        _ => format!("{} days ago", d / 86_400),
+    }
+}
+
+/// Open a folder in Finder / Explorer / the default file manager.
+pub(crate) fn reveal_in_file_manager(path: &std::path::Path) {
+    let cmd = if cfg!(target_os = "macos") {
+        "open"
+    } else if cfg!(target_os = "windows") {
+        "explorer"
+    } else {
+        "xdg-open"
+    };
+    if let Err(e) = std::process::Command::new(cmd).arg(path).spawn() {
+        tracing::warn!("could not open {}: {e}", path.display());
+    }
+}
 
 /// Maximum width of the content column.
 const COLUMN_WIDTH: f32 = 560.0;

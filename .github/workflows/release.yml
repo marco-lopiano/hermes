@@ -1,0 +1,193 @@
+# Manual release: Actions tab → "Release" → "Run workflow".
+#
+# The version comes from Cargo.toml. To release a new version, change it there,
+# commit and push first, then run this workflow. It builds macOS, Windows and
+# Linux and creates a DRAFT release named v<version> with the files attached.
+# Nothing is public until you press "Publish" on the draft; the git tag is
+# created at that moment.
+
+name: Release
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  prepare:
+    name: Read version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read version from Cargo.toml
+        id: version
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 \
+            | jq -r '.packages[] | select(.name == "hermes") | .version')
+          echo "Version: $version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Stop if this version was already released
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          if gh release view "v$VERSION" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::error::A release v$VERSION already exists (maybe as a draft). Bump the version in Cargo.toml, or delete that release, then run again."
+            exit 1
+          fi
+          if git ls-remote --exit-code --tags origin "refs/tags/v$VERSION" >/dev/null; then
+            echo "::error::The tag v$VERSION already exists. Bump the version in Cargo.toml, then run again."
+            exit 1
+          fi
+
+  macos:
+    name: Build macOS (universal)
+    needs: prepare
+    runs-on: macos-latest
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build for Apple Silicon and Intel
+        run: |
+          cargo build --release --locked --target aarch64-apple-darwin
+          cargo build --release --locked --target x86_64-apple-darwin
+
+      - name: Package Hermes.app
+        run: |
+          app="Hermes.app"
+          mkdir -p "$app/Contents/MacOS"
+          # One binary that runs natively on both Apple Silicon and Intel.
+          lipo -create -output "$app/Contents/MacOS/hermes" \
+            target/aarch64-apple-darwin/release/hermes \
+            target/x86_64-apple-darwin/release/hermes
+          cat > "$app/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key><string>Hermes</string>
+            <key>CFBundleDisplayName</key><string>Hermes</string>
+            <key>CFBundleIdentifier</key><string>io.github.marco-lopiano.hermes</string>
+            <key>CFBundleExecutable</key><string>hermes</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleVersion</key><string>${VERSION}</string>
+            <key>CFBundleShortVersionString</key><string>${VERSION}</string>
+            <key>LSMinimumSystemVersion</key><string>11.0</string>
+            <key>NSHighResolutionCapable</key><true/>
+          </dict>
+          </plist>
+          EOF
+          # Ad-hoc signature: required for arm64, not a developer signature.
+          codesign --force --deep --sign - "$app"
+          # ditto keeps the bundle's permissions and metadata intact.
+          ditto -c -k --keepParent "$app" "Hermes-${VERSION}-macos-universal.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          path: Hermes-*-macos-universal.zip
+          if-no-files-found: error
+
+  windows:
+    name: Build Windows (x64)
+    needs: prepare
+    runs-on: windows-latest
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      # .cargo/config.toml links the C runtime statically, so the .exe
+      # needs no Visual C++ Redistributable.
+      - name: Build
+        run: cargo build --release --locked
+
+      - name: Package
+        shell: pwsh
+        run: |
+          Compress-Archive -Path target/release/hermes.exe `
+            -DestinationPath "Hermes-$env:VERSION-windows-x64.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: Hermes-*-windows-x64.zip
+          if-no-files-found: error
+
+  linux:
+    name: Build Linux (x86_64)
+    needs: prepare
+    # The oldest supported Ubuntu runner: an older glibc means the binary
+    # runs on more distributions.
+    runs-on: ubuntu-22.04
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install system libraries for the window (X11 / Wayland)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libxkbcommon-dev libwayland-dev libxcb-render0-dev \
+            libxcb-shape0-dev libxcb-xfixes0-dev libgl1-mesa-dev
+
+      - name: Build
+        run: cargo build --release --locked
+
+      - name: Package
+        run: |
+          dir="hermes-${VERSION}-linux-x86_64"
+          mkdir "$dir"
+          cp target/release/hermes "$dir/"
+          tar -czf "$dir.tar.gz" "$dir"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: hermes-*-linux-x86_64.tar.gz
+          if-no-files-found: error
+
+  release:
+    name: Create draft release
+    needs: [prepare, macos, windows, linux]
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Checksums
+        working-directory: dist
+        run: sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt
+
+      - name: Create draft release
+        run: |
+          gh release create "v$VERSION" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "Hermes v$VERSION" \
+            --generate-notes \
+            --draft

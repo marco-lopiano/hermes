@@ -4,11 +4,13 @@
 //! - [`config`]: TTL presets, CG-aware ignore rules, on-disk store locations.
 //! - [`manifest`]: folder scanning, BLAKE3 hashing and relative-path safety.
 //! - [`auth`]: share tickets, host-side share sessions and the SPAKE2 handshake.
+//! - [`history`]: persistent sent/received history (no passwords).
 //! - [`transfer`]: the iroh endpoint/router, control protocol and blob sync.
 //! - [`ui`]: the egui desktop front-end.
 
 pub mod auth;
 pub mod config;
+pub mod history;
 pub mod manifest;
 pub mod transfer;
 pub mod ui;
