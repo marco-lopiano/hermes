@@ -1,6 +1,7 @@
 # Hermes
 
-Hermes is a small desktop app for sending a project folder straight from one computer to another. It's built for OpenUSD CG work: `.usd`, `.usda`, `.usdc` and `.usdz` files, textures (`.exr`, `.png`, `.jpg`, `.tx`, UDIM sequences) and audio (`.wav`, `.flac`, `.ogg`). There's no cloud storage in between and you don't need to set up port forwarding.
+Hermes is a desktop app for sending and receiving project files from one computer to another. The whole idea behind is ro replicate the user experience of github and editing code to the world of CG and collaborating on a project. 
+It's built around OpenUsd and fullt supports `.usd`, `.usda`, `.usdc` and `.usdz` files, textures (`.exr`, `.png`, `.jpg`, `.tx`, UDIM sequences) and audio (`.wav`, `.flac`, `.ogg`). There's no cloud storage in between and you don't need to set up port forwarding.
 
 It is a single, self-contained Rust binary. The networking uses [iroh](https://iroh.computer) and the window uses [egui](https://github.com/emilk/egui). There is no Node or JavaScript build step.
 
